@@ -3,27 +3,116 @@ package store
 import (
 	"sync"
 	"testing"
+	"time"
 )
+
+// fakeClock is a manually advanced clock, safe for concurrent use.
+type fakeClock struct {
+	mu sync.Mutex
+	t  time.Time
+}
+
+func newFakeClock() *fakeClock { return &fakeClock{t: time.Unix(1_700_000_000, 0)} }
+
+func (c *fakeClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.t
+}
+
+func (c *fakeClock) Advance(d time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.t = c.t.Add(d)
+}
 
 func TestInMemoryStore_ConcurrentIncrement(t *testing.T) {
 	s := NewInMemoryStore()
+	defer s.Close()
 	const n = 100
 	var wg sync.WaitGroup
+	seen := make([]bool, n+1)
+	var mu sync.Mutex
 	for i := 0; i < n; i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if _, err := s.IncrementCount("client"); err != nil {
+			count, _, err := s.Increment("client", time.Minute)
+			if err != nil {
 				t.Error(err)
+				return
 			}
-			if _, err := s.GetCurrentCount("client"); err != nil {
-				t.Error(err)
+			mu.Lock()
+			defer mu.Unlock()
+			if count < 1 || count > n || seen[count] {
+				t.Errorf("unexpected or duplicate count %d", count)
+				return
 			}
+			seen[count] = true
 		}()
 	}
 	wg.Wait()
-	got, _ := s.GetCurrentCount("client")
-	if got != n {
-		t.Fatalf("count = %d, want %d", got, n)
+}
+
+func TestInMemoryStore_WindowExpiry(t *testing.T) {
+	clk := newFakeClock()
+	s := NewInMemoryStore(WithClock(clk.Now))
+	defer s.Close()
+	start := clk.Now()
+
+	for i := 1; i <= 3; i++ {
+		count, resetAt, err := s.Increment("a", time.Minute)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if count != i {
+			t.Fatalf("count = %d, want %d", count, i)
+		}
+		if want := start.Add(time.Minute); !resetAt.Equal(want) {
+			t.Fatalf("resetAt = %v, want %v", resetAt, want)
+		}
+		clk.Advance(10 * time.Second)
+	}
+
+	// Just before the window ends the count keeps growing.
+	clk.Advance(29 * time.Second) // start+59s
+	if count, _, _ := s.Increment("a", time.Minute); count != 4 {
+		t.Fatalf("count before window end = %d, want 4", count)
+	}
+
+	// Once the window elapses the count starts over in a new window.
+	clk.Advance(time.Second) // start+60s
+	count, resetAt, _ := s.Increment("a", time.Minute)
+	if count != 1 {
+		t.Fatalf("count after window end = %d, want 1", count)
+	}
+	if want := clk.Now().Add(time.Minute); !resetAt.Equal(want) {
+		t.Fatalf("resetAt = %v, want %v", resetAt, want)
+	}
+}
+
+func TestInMemoryStore_ClientsAreIndependent(t *testing.T) {
+	s := NewInMemoryStore()
+	defer s.Close()
+	s.Increment("a", time.Minute)
+	s.Increment("a", time.Minute)
+	if count, _, _ := s.Increment("b", time.Minute); count != 1 {
+		t.Fatalf("count for b = %d, want 1", count)
+	}
+}
+
+func TestInMemoryStore_Reset(t *testing.T) {
+	s := NewInMemoryStore()
+	defer s.Close()
+	s.Increment("a", time.Minute)
+	s.Increment("a", time.Minute)
+	if err := s.Reset("a"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Reset("missing"); err != nil {
+		t.Fatal(err)
+	}
+	if count, _, _ := s.Increment("a", time.Minute); count != 1 {
+		t.Fatalf("count after reset = %d, want 1", count)
 	}
 }
