@@ -106,15 +106,15 @@ rather than skip when Redis is unreachable.
 
 ## Releasing
 
-Until the core module's v1.0.0 is tagged, `go.mod` builds against the core
-module in this repository through
-`replace github.com/luk3skyw4lker/rate-limiter => ../..`. To release:
+This module is versioned separately from the core module, with tags of the
+form `store/redisstore/vX.Y.Z`. It depends on a released core version, not on
+the code next to it, so when a change needs a new core API:
 
-1. Tag the core module: `v1.0.0`.
-2. In `store/redisstore`, delete the `replace` directive, run `go mod tidy`
-   (it must resolve `github.com/luk3skyw4lker/rate-limiter v1.0.0`), run the
-   tests, and commit.
-3. Tag this module from that commit: `store/redisstore/v1.0.0`.
+1. Release the core module first (`vX.Y.Z`).
+2. In `store/redisstore`, bump the requirement (`go get
+   github.com/luk3skyw4lker/rate-limiter@vX.Y.Z && go mod tidy`), run the tests
+   against a Redis, and commit.
+3. Tag this module from that commit: `store/redisstore/vA.B.C`.
 
 go-redis is pinned to v9.18.0, the newest release that supports Go 1.23. Later
 releases require Go 1.24 or newer, so raise the `go` directive before you
