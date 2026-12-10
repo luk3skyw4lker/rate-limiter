@@ -76,8 +76,10 @@ Options:
 - Sliding window: the server clock is read in microseconds, and windows are
   rounded up to a whole microsecond. Apart from that, the decision, `Estimate`,
   `RetryAfter` and `ResetAfter` are computed with the same floating-point
-  operations as `store.InMemoryStore` (in nanoseconds), so they match it
-  exactly for the same instant.
+  operations as `store.InMemoryStore` (in nanoseconds), so they match it for
+  the same instant. The one exception is that `RetryAfter` can differ by 1ns,
+  because on some platforms (such as arm64) Go fuses a multiply and an add
+  into one instruction and Lua does not.
 
 ## Requirements
 
