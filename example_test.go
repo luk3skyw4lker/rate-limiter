@@ -22,3 +22,11 @@ func ExampleWithKeyFunc() {
 	)
 	defer limiter.Close()
 }
+
+func ExampleNewSlidingWindow() {
+	yourHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {})
+
+	limiter := ratelimiter.NewSlidingWindow(100, time.Minute) // ~100 requests in any minute
+	defer limiter.Close()
+	http.Handle("/api/", limiter.Middleware(yourHandler))
+}
