@@ -8,8 +8,8 @@ permissions:
   contents: read
 
 jobs:
-  # Unit tests for the module itself. Further jobs (e.g. a Redis store with a
-  # redis service container) can be added alongside this one.
+  # Unit tests for the core module. The nested store/redisstore module is
+  # excluded from ./... here and tested by the redis job below.
   test:
     name: go ${{ matrix.go }}
     runs-on: ubuntu-latest
@@ -23,6 +23,47 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version: ${{ matrix.go }}
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Test
+        run: go test -race ./...
+
+  # The store/redisstore module, tested against a real Redis. REDIS_REQUIRED
+  # makes the tests fail instead of skipping if Redis is unreachable;
+  # REDIS_DISPOSABLE allows tests that flush the server's script cache.
+  redis:
+    name: redisstore, go ${{ matrix.go }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        go: ['1.23', 'stable']
+    services:
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 2s
+          --health-timeout 3s
+          --health-retries 15
+    defaults:
+      run:
+        working-directory: store/redisstore
+    env:
+      REDIS_ADDR: localhost:6379
+      REDIS_REQUIRED: '1'
+      REDIS_DISPOSABLE: '1'
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ matrix.go }}
+          cache-dependency-path: store/redisstore/go.sum
 
       - name: Vet
         run: go vet ./...
