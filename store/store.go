@@ -39,6 +39,7 @@ const DefaultSweepInterval = time.Minute
 type InMemoryStore struct {
 	mu            sync.Mutex
 	entries       map[string]*entry
+	sliding       map[string]*slidingEntry
 	now           func() time.Time
 	sweepInterval time.Duration
 	nextSweep     time.Time
@@ -54,7 +55,7 @@ func WithClock(now func() time.Time) Option {
 }
 
 // WithSweepInterval sets how often expired entries are evicted. A sweep is
-// O(number of entries) and runs during an Increment call once the interval
+// O(number of entries) and runs during an Increment or TakeSliding call once the interval
 // has elapsed since the previous sweep. Zero sweeps on every call. The
 // default is DefaultSweepInterval.
 func WithSweepInterval(d time.Duration) Option {
@@ -65,6 +66,7 @@ func WithSweepInterval(d time.Duration) Option {
 func NewInMemoryStore(opts ...Option) *InMemoryStore {
 	s := &InMemoryStore{
 		entries:       make(map[string]*entry),
+		sliding:       make(map[string]*slidingEntry),
 		now:           time.Now,
 		sweepInterval: DefaultSweepInterval,
 	}
@@ -102,14 +104,21 @@ func (s *InMemoryStore) sweep(now time.Time) {
 			delete(s.entries, id)
 		}
 	}
+	// A sliding entry two or more windows old no longer affects any estimate.
+	for id, e := range s.sliding {
+		if index, _ := windowPosition(now, e.window); e.index < index-1 {
+			delete(s.sliding, id)
+		}
+	}
 	s.nextSweep = now.Add(s.sweepInterval)
 }
 
-// Reset implements Store.
+// Reset implements Store. It clears both fixed and sliding window state.
 func (s *InMemoryStore) Reset(clientId string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	delete(s.entries, clientId)
+	delete(s.sliding, clientId)
 	return nil
 }
 
