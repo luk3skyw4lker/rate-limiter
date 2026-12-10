@@ -23,9 +23,11 @@ import (
 	"github.com/luk3skyw4lker/rate-limiter/store"
 )
 
-// Tests run against a real Redis at REDIS_ADDR (default localhost:6379). If
-// it cannot be reached they are skipped, unless REDIS_REQUIRED is set (as in
-// CI), in which case they fail. Every test uses its own random key prefix and
+// Tests run against a real Redis at REDIS_ADDR. There is deliberately no
+// default address, so the tests never touch whatever Redis happens to be
+// running locally for another project. If REDIS_ADDR is unset or unreachable
+// they are skipped, unless REDIS_REQUIRED is set (as in CI), in which case
+// they fail. Every test uses its own random key prefix and
 // deletes its keys afterwards. Set REDIS_DISPOSABLE=1 only for a Redis
 // dedicated to the tests: it enables a test that runs SCRIPT FLUSH.
 
@@ -36,15 +38,13 @@ const hour = time.Hour
 
 var bg = context.Background()
 
-func redisAddr() string {
-	if a := os.Getenv("REDIS_ADDR"); a != "" {
-		return a
-	}
-	return "localhost:6379"
-}
+func redisAddr() string { return os.Getenv("REDIS_ADDR") }
 
 // pingRedis checks once whether the test Redis is reachable.
 var pingRedis = sync.OnceValue(func() error {
+	if redisAddr() == "" {
+		return errors.New("REDIS_ADDR is not set")
+	}
 	client := redis.NewClient(&redis.Options{Addr: redisAddr()})
 	defer client.Close()
 	ctx, cancel := context.WithTimeout(bg, 2*time.Second)

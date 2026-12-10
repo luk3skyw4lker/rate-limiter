@@ -89,7 +89,7 @@ from Redis 5. The tests run against Redis 7.
 
 ## Running the tests
 
-The tests need a Redis server at `REDIS_ADDR` (default `localhost:6379`) and
+The tests need a Redis server at `REDIS_ADDR` (there is no default, so they never touch a Redis you run for something else) and
 skip if they cannot reach one:
 
 ```sh
