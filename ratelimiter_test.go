@@ -2,6 +2,7 @@ package ratelimiter_test
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -12,6 +13,8 @@ import (
 	ratelimiter "github.com/luk3skyw4lker/rate-limiter"
 	"github.com/luk3skyw4lker/rate-limiter/store"
 )
+
+var ctx = context.Background()
 
 type fakeClock struct {
 	mu sync.Mutex
@@ -48,9 +51,34 @@ func do(h http.Handler, remoteAddr string, header http.Header) *httptest.Respons
 	return rec
 }
 
-func TestMiddleware_PassesThroughThenReturns429WithRetryAfter(t *testing.T) {
+// wantResponse checks the status and rate limit headers of rec. An empty
+// retryAfter means the header must be absent.
+func wantResponse(t *testing.T, rec *httptest.ResponseRecorder, code int, limit, remaining, reset, retryAfter string) {
+	t.Helper()
+	if rec.Code != code {
+		t.Fatalf("status = %d, want %d", rec.Code, code)
+	}
+	for name, want := range map[string]string{
+		"RateLimit-Limit":     limit,
+		"RateLimit-Remaining": remaining,
+		"RateLimit-Reset":     reset,
+	} {
+		if got := rec.Header().Get(name); got != want {
+			t.Errorf("%s = %q, want %q", name, got, want)
+		}
+	}
+	got, present := rec.Header()["Retry-After"]
+	switch {
+	case retryAfter == "" && present:
+		t.Errorf("unexpected Retry-After %q", got)
+	case retryAfter != "" && (len(got) != 1 || got[0] != retryAfter):
+		t.Errorf("Retry-After = %q, want %q", got, retryAfter)
+	}
+}
+
+func TestMiddleware_FixedWindowHeadersAnd429(t *testing.T) {
 	clk := newFakeClock()
-	l := ratelimiter.New(2, time.Minute, ratelimiter.WithClock(clk.Now))
+	l := ratelimiter.MustNew(2, time.Minute, ratelimiter.WithClock(clk.Now))
 	defer l.Close()
 
 	var calls int
@@ -59,41 +87,119 @@ func TestMiddleware_PassesThroughThenReturns429WithRetryAfter(t *testing.T) {
 		okHandler.ServeHTTP(w, r)
 	}))
 
-	for i := 0; i < 2; i++ {
-		rec := do(h, "203.0.113.7:1234", nil)
-		if rec.Code != http.StatusOK || rec.Body.String() != "ok" {
-			t.Fatalf("request %d: got %d %q, want 200 ok", i+1, rec.Code, rec.Body.String())
-		}
-		if rec.Header().Get("Retry-After") != "" {
-			t.Fatalf("request %d: unexpected Retry-After header", i+1)
-		}
-	}
-
 	rec := do(h, "203.0.113.7:1234", nil)
-	if rec.Code != http.StatusTooManyRequests {
-		t.Fatalf("got %d, want 429", rec.Code)
+	wantResponse(t, rec, http.StatusOK, "2", "1", "60", "")
+	if rec.Body.String() != "ok" {
+		t.Fatalf("body = %q, want ok", rec.Body.String())
 	}
-	if got := rec.Header().Get("Retry-After"); got != "60" {
-		t.Fatalf("Retry-After = %q, want %q", got, "60")
-	}
+	clk.Advance(10 * time.Second)
+	wantResponse(t, do(h, "203.0.113.7:1234", nil), http.StatusOK, "2", "0", "50", "")
+
+	wantResponse(t, do(h, "203.0.113.7:1234", nil), http.StatusTooManyRequests, "2", "0", "50", "50")
 	if calls != 2 {
 		t.Fatalf("next handler called %d times, want 2", calls)
 	}
 
-	clk.Advance(44*time.Second + 500*time.Millisecond)
-	rec = do(h, "203.0.113.7:1234", nil)
-	if got := rec.Header().Get("Retry-After"); rec.Code != http.StatusTooManyRequests || got != "16" {
-		t.Fatalf("got %d Retry-After=%q, want 429 Retry-After=16 (rounded up)", rec.Code, got)
-	}
+	// Fractional seconds round up in both headers.
+	clk.Advance(34*time.Second + 500*time.Millisecond) // 15.5s left
+	wantResponse(t, do(h, "203.0.113.7:1234", nil), http.StatusTooManyRequests, "2", "0", "16", "16")
 
-	clk.Advance(16 * time.Second)
-	if rec := do(h, "203.0.113.7:1234", nil); rec.Code != http.StatusOK {
-		t.Fatalf("after window: got %d, want 200", rec.Code)
+	clk.Advance(15*time.Second + 500*time.Millisecond)
+	wantResponse(t, do(h, "203.0.113.7:1234", nil), http.StatusOK, "2", "1", "60", "")
+}
+
+func TestMiddleware_SlidingWindowHeadersAnd429(t *testing.T) {
+	clock := newFakeClock()
+	clock.t = clock.t.Truncate(time.Minute).Add(time.Minute) // align to a window start
+	l := ratelimiter.MustNewSlidingWindow(2, time.Minute, ratelimiter.WithClock(clock.Now))
+	defer l.Close()
+	h := l.Middleware(okHandler)
+
+	// ResetAfter: the rest of this window (60s) plus one more window.
+	wantResponse(t, do(h, "192.0.2.1:1234", nil), http.StatusOK, "2", "1", "120", "")
+	wantResponse(t, do(h, "192.0.2.1:1234", nil), http.StatusOK, "2", "0", "120", "")
+
+	clock.Advance(15 * time.Second)
+	// curr == limit, 15s in: the client must wait the 45s left in the window
+	// (plus the strict-inequality nanosecond, rounded up to a second). Its
+	// usage fully resets 45s + 60s from now.
+	wantResponse(t, do(h, "192.0.2.1:1234", nil), http.StatusTooManyRequests, "2", "0", "105", "46")
+
+	// Two windows later the client is fully allowed again.
+	clock.Advance(2 * time.Minute)
+	wantResponse(t, do(h, "192.0.2.1:1234", nil), http.StatusOK, "2", "1", "105", "")
+}
+
+func TestMiddleware_RetryAfterIsAtLeastOneSecond(t *testing.T) {
+	clock := newFakeClock()
+	clock.t = clock.t.Truncate(time.Minute).Add(time.Minute)
+	l := ratelimiter.MustNewSlidingWindow(1, time.Minute, ratelimiter.WithClock(clock.Now))
+	defer l.Close()
+	h := l.Middleware(okHandler)
+
+	do(h, "192.0.2.1:1", nil)
+	// At the next boundary the previous request still weighs 1: denied, and
+	// the exact wait is a single nanosecond.
+	clock.Advance(time.Minute)
+	wantResponse(t, do(h, "192.0.2.1:1", nil), http.StatusTooManyRequests, "1", "0", "60", "1")
+}
+
+// failingStore implements both store algorithms and fails every call.
+type failingStore struct{}
+
+var errBroken = errors.New("store is broken")
+
+func (failingStore) Reset(context.Context, string) error { return errBroken }
+func (failingStore) Close() error                        { return nil }
+func (failingStore) Increment(context.Context, string, time.Duration) (int, time.Duration, error) {
+	return 0, 0, errBroken
+}
+func (failingStore) TakeSliding(context.Context, string, time.Duration, int) (store.SlidingResult, error) {
+	return store.SlidingResult{}, errBroken
+}
+
+func TestMiddleware_StoreErrorIs500(t *testing.T) {
+	for name, newLimiter := range map[string]func(int, time.Duration, ...ratelimiter.Option) (*ratelimiter.Limiter, error){
+		"fixed":   ratelimiter.New,
+		"sliding": ratelimiter.NewSlidingWindow,
+	} {
+		t.Run(name, func(t *testing.T) {
+			l, err := newLimiter(5, time.Minute, ratelimiter.WithStore(failingStore{}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			called := false
+			h := l.Middleware(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { called = true }))
+			if rec := do(h, "192.0.2.1:1", nil); rec.Code != http.StatusInternalServerError {
+				t.Fatalf("status = %d, want 500", rec.Code)
+			}
+			if called {
+				t.Fatal("next handler called despite store error")
+			}
+			if l.Allow(ctx, "k") {
+				t.Fatal("Allow returned true on store error")
+			}
+		})
+	}
+}
+
+func TestMiddleware_UsesRequestContext(t *testing.T) {
+	l := ratelimiter.MustNew(5, time.Minute)
+	defer l.Close()
+	h := l.Middleware(okHandler)
+
+	reqCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	req := httptest.NewRequest(http.MethodGet, "/", nil).WithContext(reqCtx)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("cancelled request: status = %d, want 500", rec.Code)
 	}
 }
 
 func TestMiddleware_KeysByClientIP(t *testing.T) {
-	l := ratelimiter.New(1, time.Minute)
+	l := ratelimiter.MustNew(1, time.Minute)
 	defer l.Close()
 	h := l.Middleware(okHandler)
 
@@ -118,7 +224,7 @@ func TestMiddleware_KeysByClientIP(t *testing.T) {
 }
 
 func TestMiddleware_IgnoresXForwardedForByDefault(t *testing.T) {
-	l := ratelimiter.New(1, time.Minute)
+	l := ratelimiter.MustNew(1, time.Minute)
 	defer l.Close()
 	h := l.Middleware(okHandler)
 
@@ -130,7 +236,7 @@ func TestMiddleware_IgnoresXForwardedForByDefault(t *testing.T) {
 }
 
 func TestMiddleware_CustomKeyFunc(t *testing.T) {
-	l := ratelimiter.New(1, time.Minute, ratelimiter.WithKeyFunc(func(r *http.Request) string {
+	l := ratelimiter.MustNew(1, time.Minute, ratelimiter.WithKeyFunc(func(r *http.Request) string {
 		return r.Header.Get("X-Real-IP")
 	}))
 	defer l.Close()
@@ -149,60 +255,165 @@ func TestMiddleware_CustomKeyFunc(t *testing.T) {
 
 func TestMiddleware_ConcurrentRequestsAllowExactlyMax(t *testing.T) {
 	const max = 10
-	l := ratelimiter.New(max, time.Minute)
-	defer l.Close()
-	var passed atomic.Int64
-	h := l.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		passed.Add(1)
-	}))
+	for name, newLimiter := range map[string]func(int, time.Duration, ...ratelimiter.Option) *ratelimiter.Limiter{
+		"fixed":   ratelimiter.MustNew,
+		"sliding": ratelimiter.MustNewSlidingWindow,
+	} {
+		t.Run(name, func(t *testing.T) {
+			l := newLimiter(max, time.Hour)
+			defer l.Close()
+			var passed atomic.Int64
+			h := l.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				passed.Add(1)
+			}))
 
-	var wg sync.WaitGroup
-	var limited atomic.Int64
-	for i := 0; i < 100; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			if do(h, "192.0.2.1:5555", nil).Code == http.StatusTooManyRequests {
-				limited.Add(1)
+			var wg sync.WaitGroup
+			var limited atomic.Int64
+			for i := 0; i < 100; i++ {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					if do(h, "192.0.2.1:5555", nil).Code == http.StatusTooManyRequests {
+						limited.Add(1)
+					}
+				}()
 			}
-		}()
+			wg.Wait()
+			if passed.Load() != max || limited.Load() != 100-max {
+				t.Fatalf("passed=%d limited=%d, want %d and %d", passed.Load(), limited.Load(), max, 100-max)
+			}
+		})
 	}
-	wg.Wait()
-	if passed.Load() != max || limited.Load() != 100-max {
-		t.Fatalf("passed=%d limited=%d, want %d and %d", passed.Load(), limited.Load(), max, 100-max)
+}
+
+func TestLimiter_Take(t *testing.T) {
+	clk := newFakeClock()
+	l := ratelimiter.MustNew(2, time.Minute, ratelimiter.WithClock(clk.Now))
+	defer l.Close()
+
+	var res ratelimiter.Result
+	res, err := l.Take(ctx, "k")
+	if want := (ratelimiter.Result{Allowed: true, Limit: 2, Remaining: 1, ResetAfter: time.Minute}); err != nil || res != want {
+		t.Fatalf("Take = %+v, %v; want %+v", res, err, want)
+	}
+	l.Take(ctx, "k")
+	clk.Advance(20 * time.Second)
+	res, err = l.Take(ctx, "k")
+	if want := (ratelimiter.Result{Limit: 2, RetryAfter: 40 * time.Second, ResetAfter: 40 * time.Second}); err != nil || res != want {
+		t.Fatalf("Take = %+v, %v; want %+v", res, err, want)
+	}
+}
+
+func TestLimiter_CancelledContext(t *testing.T) {
+	l := ratelimiter.MustNew(1, time.Minute)
+	defer l.Close()
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := l.Take(cancelled, "k"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Take err = %v, want context.Canceled", err)
+	}
+	if l.Allow(cancelled, "k") {
+		t.Fatal("Allow returned true with a cancelled context")
+	}
+	if err := l.Reset(cancelled, "k"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Reset err = %v, want context.Canceled", err)
+	}
+}
+
+// fixedOnlyStore supports only the fixed window algorithm.
+type fixedOnlyStore struct{ *store.InMemoryStore }
+
+func (s fixedOnlyStore) TakeSliding() {} // shadows the promoted method with an incompatible one
+
+func TestConstructors_Errors(t *testing.T) {
+	cases := []struct {
+		name string
+		new  func() (*ratelimiter.Limiter, error)
+		want error
+	}{
+		{"New zero window", func() (*ratelimiter.Limiter, error) { return ratelimiter.New(1, 0) }, ratelimiter.ErrInvalidWindow},
+		{"New negative limit", func() (*ratelimiter.Limiter, error) { return ratelimiter.New(-1, time.Minute) }, ratelimiter.ErrInvalidLimit},
+		{"NewSlidingWindow negative window", func() (*ratelimiter.Limiter, error) { return ratelimiter.NewSlidingWindow(1, -time.Second) }, ratelimiter.ErrInvalidWindow},
+		{"NewSlidingWindow negative limit", func() (*ratelimiter.Limiter, error) { return ratelimiter.NewSlidingWindow(-1, time.Minute) }, ratelimiter.ErrInvalidLimit},
+		{"NewSlidingWindow fixed-only store", func() (*ratelimiter.Limiter, error) {
+			return ratelimiter.NewSlidingWindow(1, time.Minute, ratelimiter.WithStore(fixedOnlyStore{store.NewInMemoryStore()}))
+		}, ratelimiter.ErrUnsupportedStore},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			l, err := tc.new()
+			if !errors.Is(err, tc.want) {
+				t.Fatalf("err = %v, want errors.Is(err, %v)", err, tc.want)
+			}
+			if l != nil {
+				t.Fatal("got a non-nil Limiter with an error")
+			}
+		})
+	}
+	// The same store works with the fixed window.
+	if _, err := ratelimiter.New(1, time.Minute, ratelimiter.WithStore(fixedOnlyStore{store.NewInMemoryStore()})); err != nil {
+		t.Fatalf("New with fixed-only store: %v", err)
+	}
+}
+
+func TestMustConstructors_PanicOnError(t *testing.T) {
+	for name, f := range map[string]func(){
+		"MustNew":              func() { ratelimiter.MustNew(1, 0) },
+		"MustNewSlidingWindow": func() { ratelimiter.MustNewSlidingWindow(-1, time.Minute) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			defer func() {
+				r := recover()
+				err, ok := r.(error)
+				if !ok {
+					t.Fatalf("recovered %v, want an error", r)
+				}
+				if !errors.Is(err, ratelimiter.ErrInvalidWindow) && !errors.Is(err, ratelimiter.ErrInvalidLimit) {
+					t.Fatalf("panic value %v does not wrap a config error", err)
+				}
+			}()
+			f()
+		})
 	}
 }
 
 func TestWithStore(t *testing.T) {
 	clk := newFakeClock()
 	s := store.NewInMemoryStore(store.WithClock(clk.Now))
-	l := ratelimiter.New(1, time.Minute, ratelimiter.WithStore(s), ratelimiter.WithClock(clk.Now))
+	l := ratelimiter.MustNew(1, time.Minute, ratelimiter.WithStore(s))
 	defer l.Close()
 
-	if !l.Allow("k") || l.Allow("k") {
+	if !l.Allow(ctx, "k") || l.Allow(ctx, "k") {
 		t.Fatal("expected first allowed, second denied")
 	}
 	// The supplied store holds the state.
-	if err := s.Reset(context.Background(), "k"); err != nil {
+	if err := s.Reset(ctx, "k"); err != nil {
 		t.Fatal(err)
 	}
-	if !l.Allow("k") {
+	if !l.Allow(ctx, "k") {
 		t.Fatal("expected allowed after resetting the supplied store")
 	}
 }
 
 func TestLimiter_Reset(t *testing.T) {
-	l := ratelimiter.New(1, time.Minute)
-	defer l.Close()
-	l.Allow("k")
-	if l.Allow("k") {
-		t.Fatal("expected denied")
-	}
-	if err := l.Reset("k"); err != nil {
-		t.Fatal(err)
-	}
-	if !l.Allow("k") {
-		t.Fatal("expected allowed after Reset")
+	for name, newLimiter := range map[string]func(int, time.Duration, ...ratelimiter.Option) *ratelimiter.Limiter{
+		"fixed":   ratelimiter.MustNew,
+		"sliding": ratelimiter.MustNewSlidingWindow,
+	} {
+		t.Run(name, func(t *testing.T) {
+			l := newLimiter(1, time.Minute)
+			defer l.Close()
+			l.Allow(ctx, "k")
+			if l.Allow(ctx, "k") {
+				t.Fatal("expected denied")
+			}
+			if err := l.Reset(ctx, "k"); err != nil {
+				t.Fatal(err)
+			}
+			if !l.Allow(ctx, "k") {
+				t.Fatal("expected allowed after Reset")
+			}
+		})
 	}
 }
 
