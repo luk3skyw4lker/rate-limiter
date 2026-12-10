@@ -43,22 +43,27 @@ func redisAddr() string {
 	return "localhost:6379"
 }
 
+// pingRedis checks once whether the test Redis is reachable.
+var pingRedis = sync.OnceValue(func() error {
+	client := redis.NewClient(&redis.Options{Addr: redisAddr()})
+	defer client.Close()
+	ctx, cancel := context.WithTimeout(bg, 2*time.Second)
+	defer cancel()
+	return client.Ping(ctx).Err()
+})
+
 // newClient connects to the test Redis or skips (or fails, if REDIS_REQUIRED
 // is set) when it is unreachable.
 func newClient(t *testing.T) *redis.Client {
 	t.Helper()
-	client := redis.NewClient(&redis.Options{Addr: redisAddr()})
-	ctx, cancel := context.WithTimeout(bg, 2*time.Second)
-	defer cancel()
-	if err := client.Ping(ctx).Err(); err != nil {
-		client.Close()
+	if err := pingRedis(); err != nil {
 		msg := "redis not reachable at " + redisAddr() + " (set REDIS_ADDR to point at a Redis server): " + err.Error()
 		if os.Getenv("REDIS_REQUIRED") != "" {
 			t.Fatal(msg)
 		}
 		t.Skip(msg)
 	}
-	return client
+	return redis.NewClient(&redis.Options{Addr: redisAddr()})
 }
 
 // newStore returns a Store using a fresh random prefix whose keys are deleted
