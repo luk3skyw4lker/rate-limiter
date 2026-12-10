@@ -11,7 +11,8 @@ A lightweight and efficient rate limiter implemented in Go, designed to control 
 - Expired client entries are evicted automatically
 - Pluggable storage through small, atomic store interfaces
 
-A Redis store is coming as a separate module.
+A Redis store, for limits shared across servers, is available as a separate
+module: see [Redis store](#redis-store).
 
 ## Getting Started
 
@@ -199,6 +200,27 @@ request fits and record it only if it does. Results are durations rather than
 absolute times so a networked store can compute them with its own clock,
 avoiding clock skew with the application. `store.InMemoryStore` implements
 both interfaces.
+
+### Redis store
+
+[`store/redisstore`](store/redisstore/README.md) is a Redis-backed store that
+implements both interfaces, so all instances of your application share the
+same limits. It is a separate module, so the core module does not depend on
+go-redis:
+
+```sh
+go get github.com/luk3skyw4lker/rate-limiter/store/redisstore
+```
+
+```go
+client := redis.NewClient(&redis.Options{Addr: "localhost:6379"})
+limiter, err := ratelimiter.NewSlidingWindow(100, time.Minute,
+	ratelimiter.WithStore(redisstore.New(client)))
+```
+
+Each operation is one atomic Lua script that uses the Redis server's clock,
+and it works with Redis Cluster and Sentinel. It needs Redis 5 or later.
+`limiter.Close()` does not close the Redis client.
 
 ## License
 
