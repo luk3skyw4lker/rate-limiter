@@ -116,3 +116,50 @@ func TestInMemoryStore_Reset(t *testing.T) {
 		t.Fatalf("count after reset = %d, want 1", count)
 	}
 }
+
+func (s *InMemoryStore) len() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.entries)
+}
+
+func TestInMemoryStore_EvictsExpiredEntries(t *testing.T) {
+	clk := newFakeClock()
+	s := NewInMemoryStore(WithClock(clk.Now), WithSweepInterval(time.Minute))
+	defer s.Close()
+
+	for _, id := range []string{"a", "b", "c"} {
+		s.Increment(id, time.Minute)
+	}
+	// "long" has a window that outlives the sweep.
+	s.Increment("long", time.Hour)
+	if got := s.len(); got != 4 {
+		t.Fatalf("entries = %d, want 4", got)
+	}
+
+	// Before the sweep interval elapses nothing is swept.
+	clk.Advance(30 * time.Second)
+	s.Increment("d", time.Minute)
+	if got := s.len(); got != 5 {
+		t.Fatalf("entries before sweep = %d, want 5", got)
+	}
+
+	// After it elapses, the next Increment evicts every expired entry.
+	clk.Advance(31 * time.Second) // a, b, c expired; d and long still live
+	s.Increment("e", time.Minute)
+	if got := s.len(); got != 3 { // d, long, e
+		t.Fatalf("entries after sweep = %d, want 3", got)
+	}
+}
+
+func TestInMemoryStore_SweepIntervalZeroSweepsEveryCall(t *testing.T) {
+	clk := newFakeClock()
+	s := NewInMemoryStore(WithClock(clk.Now), WithSweepInterval(0))
+	defer s.Close()
+	s.Increment("a", time.Second)
+	clk.Advance(time.Second)
+	s.Increment("b", time.Second)
+	if got := s.len(); got != 1 {
+		t.Fatalf("entries = %d, want 1", got)
+	}
+}

@@ -26,11 +26,22 @@ type entry struct {
 	resetAt time.Time
 }
 
+// DefaultSweepInterval is how often an InMemoryStore evicts expired entries
+// unless configured otherwise with WithSweepInterval.
+const DefaultSweepInterval = time.Minute
+
 // InMemoryStore is a Store backed by a map. It is safe for concurrent use.
+//
+// Expired entries are replaced lazily when their client is seen again, and
+// at most once per sweep interval an Increment call also evicts every
+// expired entry, so clients that stop sending do not accumulate in memory.
+// No background goroutine is used.
 type InMemoryStore struct {
-	mu      sync.Mutex
-	entries map[string]*entry
-	now     func() time.Time
+	mu            sync.Mutex
+	entries       map[string]*entry
+	now           func() time.Time
+	sweepInterval time.Duration
+	nextSweep     time.Time
 }
 
 // Option configures an InMemoryStore.
@@ -42,15 +53,25 @@ func WithClock(now func() time.Time) Option {
 	return func(s *InMemoryStore) { s.now = now }
 }
 
+// WithSweepInterval sets how often expired entries are evicted. A sweep is
+// O(number of entries) and runs during an Increment call once the interval
+// has elapsed since the previous sweep. Zero sweeps on every call. The
+// default is DefaultSweepInterval.
+func WithSweepInterval(d time.Duration) Option {
+	return func(s *InMemoryStore) { s.sweepInterval = d }
+}
+
 // NewInMemoryStore returns an empty InMemoryStore.
 func NewInMemoryStore(opts ...Option) *InMemoryStore {
 	s := &InMemoryStore{
-		entries: make(map[string]*entry),
-		now:     time.Now,
+		entries:       make(map[string]*entry),
+		now:           time.Now,
+		sweepInterval: DefaultSweepInterval,
 	}
 	for _, opt := range opts {
 		opt(s)
 	}
+	s.nextSweep = s.now().Add(s.sweepInterval)
 	return s
 }
 
@@ -61,6 +82,10 @@ func (s *InMemoryStore) Increment(clientId string, window time.Duration) (int, t
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	if !now.Before(s.nextSweep) {
+		s.sweep(now)
+	}
+
 	e, ok := s.entries[clientId]
 	if !ok || !now.Before(e.resetAt) {
 		e = &entry{resetAt: now.Add(window)}
@@ -68,6 +93,16 @@ func (s *InMemoryStore) Increment(clientId string, window time.Duration) (int, t
 	}
 	e.count++
 	return e.count, e.resetAt, nil
+}
+
+// sweep removes every expired entry. s.mu must be held.
+func (s *InMemoryStore) sweep(now time.Time) {
+	for id, e := range s.entries {
+		if !now.Before(e.resetAt) {
+			delete(s.entries, id)
+		}
+	}
+	s.nextSweep = now.Add(s.sweepInterval)
 }
 
 // Reset implements Store.
