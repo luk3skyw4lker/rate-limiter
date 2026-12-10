@@ -1,8 +1,11 @@
-// Package ratelimiter provides a fixed window rate limiter with HTTP
-// middleware.
+// Package ratelimiter provides fixed window and sliding window rate limiters
+// with HTTP middleware.
 //
 //	limiter := ratelimiter.New(5, time.Minute) // 5 requests per minute
 //	http.Handle("/", limiter.Middleware(yourHandler))
+//
+// New uses a fixed window, which lets a client send up to twice the limit
+// around a window boundary. NewSlidingWindow smooths that out.
 //
 // By default clients are identified by the IP address in
 // http.Request.RemoteAddr. Behind a reverse proxy or load balancer that is
@@ -36,9 +39,14 @@ func RemoteIP(r *http.Request) string {
 	return host
 }
 
-// Limiter is a fixed window rate limiter. It is safe for concurrent use.
+// Limiter is a rate limiter with HTTP middleware. It is safe for concurrent
+// use.
 type Limiter struct {
-	limiter *limiters.FixedWindowLimiter
+	// take records a request for key and, when it is denied, reports how long
+	// the client must wait.
+	take    func(key string) (allowed bool, wait time.Duration, err error)
+	reset   func(key string) error
+	close   func() error
 	keyFunc KeyFunc
 	now     func() time.Time
 }
@@ -83,6 +91,47 @@ func WithClock(now func() time.Time) Option {
 // fixed window of the given length. It panics if window is not positive or
 // maxCount is negative.
 func New(maxCount int, window time.Duration, opts ...Option) *Limiter {
+	o := buildOptions(opts)
+	fixed := limiters.NewFixedWindowLimiter(config.Config{
+		MaxCount: maxCount,
+		Window:   window,
+		Store:    o.store,
+	})
+	return &Limiter{
+		take: func(key string) (bool, time.Duration, error) {
+			allowed, resetAt, err := fixed.Take(key)
+			return allowed, resetAt.Sub(o.now()), err
+		},
+		reset:   fixed.Reset,
+		close:   fixed.Close,
+		keyFunc: o.keyFunc,
+		now:     o.now,
+	}
+}
+
+// NewSlidingWindow returns a Limiter that allows roughly maxCount requests
+// per client in any period of the given length, using the sliding window
+// counter algorithm (see limiters.SlidingWindowLimiter). Requests it denies
+// are not counted. A store passed with WithStore must implement
+// store.SlidingStore. It panics if window is not positive, maxCount is
+// negative, or the store does not implement store.SlidingStore.
+func NewSlidingWindow(maxCount int, window time.Duration, opts ...Option) *Limiter {
+	o := buildOptions(opts)
+	sliding := limiters.NewSlidingWindowLimiter(config.Config{
+		MaxCount: maxCount,
+		Window:   window,
+		Store:    o.store,
+	})
+	return &Limiter{
+		take:    sliding.TakeWithWait,
+		reset:   sliding.Reset,
+		close:   sliding.Close,
+		keyFunc: o.keyFunc,
+		now:     o.now,
+	}
+}
+
+func buildOptions(opts []Option) options {
 	o := options{keyFunc: RemoteIP, now: time.Now}
 	for _, opt := range opts {
 		opt(&o)
@@ -90,46 +139,39 @@ func New(maxCount int, window time.Duration, opts ...Option) *Limiter {
 	if o.store == nil {
 		o.store = store.NewInMemoryStore(store.WithClock(o.now))
 	}
-	return &Limiter{
-		limiter: limiters.NewFixedWindowLimiter(config.Config{
-			MaxCount: maxCount,
-			Window:   window,
-			Store:    o.store,
-		}),
-		keyFunc: o.keyFunc,
-		now:     o.now,
-	}
+	return o
 }
 
 // Allow records a request for key and reports whether it is within the
 // limit. It returns false if the store fails.
 func (l *Limiter) Allow(key string) bool {
-	return l.limiter.Allow(key)
+	allowed, _, err := l.take(key)
+	return err == nil && allowed
 }
 
-// Reset discards key's current window, allowing it again immediately.
+// Reset discards key's current state, allowing it again immediately.
 func (l *Limiter) Reset(key string) error {
-	return l.limiter.Reset(key)
+	return l.reset(key)
 }
 
 // Close closes the underlying store.
 func (l *Limiter) Close() error {
-	return l.limiter.Close()
+	return l.close()
 }
 
 // Middleware returns a handler that rate limits requests to next. Requests
 // over the limit get 429 Too Many Requests with a Retry-After header giving
-// the seconds until the client's window ends. If the store fails, the
+// the seconds until the client may retry. If the store fails, the
 // request is rejected with 500 Internal Server Error.
 func (l *Limiter) Middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		allowed, resetAt, err := l.limiter.Take(l.keyFunc(r))
+		allowed, wait, err := l.take(l.keyFunc(r))
 		if err != nil {
 			http.Error(w, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
 			return
 		}
 		if !allowed {
-			w.Header().Set("Retry-After", strconv.Itoa(retryAfterSeconds(resetAt.Sub(l.now()))))
+			w.Header().Set("Retry-After", strconv.Itoa(retryAfterSeconds(wait)))
 			http.Error(w, http.StatusText(http.StatusTooManyRequests), http.StatusTooManyRequests)
 			return
 		}
