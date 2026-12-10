@@ -49,8 +49,9 @@ const defaultPrefix = "ratelimit:"
 // rounded up to a whole millisecond and ResetAfter has millisecond
 // resolution. The sliding window reads the server clock in microseconds and
 // rounds windows up to a whole microsecond; with that, its decisions,
-// Estimate, RetryAfter and ResetAfter are computed exactly as
-// store.InMemoryStore computes them for the same instant.
+// Estimate, RetryAfter and ResetAfter are computed with the same arithmetic
+// as store.InMemoryStore for the same instant (RetryAfter may differ by 1ns
+// where Go fuses floating-point operations).
 type Store struct {
 	client redis.UniversalClient
 	prefix string
@@ -110,8 +111,9 @@ return {count, ttl}
 // slidingScript implements the sliding window counter, mirroring
 // store.InMemoryStore.TakeSliding. Times are computed in microseconds from
 // the server clock (exact in Lua's doubles until the year 2255) and the
-// formulas in nanoseconds, so floating-point results match the Go code bit
-// for bit. Redis truncates Lua numbers to integers in replies, so durations
+// formulas in nanoseconds with the same operations as the Go code, so results
+// match it up to floating-point rounding (Go may fuse a multiply and an add
+// on some platforms, which can move RetryAfter by 1ns). Redis truncates Lua numbers to integers in replies, so durations
 // are returned as integer nanoseconds and the estimate as a string with 17
 // significant digits (enough to round-trip a float64).
 //

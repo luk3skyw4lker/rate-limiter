@@ -399,7 +399,10 @@ func TestTakeSliding_PrevWindowWeighted(t *testing.T) {
 	if want := 100*(1-f) + float64(allowed); math.Abs(res.Estimate-want) > 1e-9 {
 		t.Fatalf("Estimate = %v, want %v", res.Estimate, want)
 	}
-	target := (1 - float64(limit-allowed)/100) * float64(hour)
+	// The conversion stops Go from fusing the multiply and the subtraction
+	// below into one FMA instruction (as it may on arm64), which Lua never
+	// does and which can change the result by 1ns.
+	target := float64((1 - float64(limit-allowed)/100) * float64(hour))
 	want := time.Duration(math.Ceil(target-float64(elapsed))) + 1
 	if res.RetryAfter != want {
 		t.Fatalf("RetryAfter = %v, want %v", res.RetryAfter, want)
