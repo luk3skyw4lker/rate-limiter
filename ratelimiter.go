@@ -14,6 +14,7 @@
 package ratelimiter
 
 import (
+	"context"
 	"math"
 	"net"
 	"net/http"
@@ -92,40 +93,43 @@ func WithClock(now func() time.Time) Option {
 // maxCount is negative.
 func New(maxCount int, window time.Duration, opts ...Option) *Limiter {
 	o := buildOptions(opts)
-	fixed := limiters.NewFixedWindowLimiter(config.Config{
+	l, err := limiters.NewFixedWindowLimiter(config.Config{
 		MaxCount: maxCount,
 		Window:   window,
 		Store:    o.store,
 	})
-	return &Limiter{
-		take: func(key string) (bool, time.Duration, error) {
-			allowed, resetAt, err := fixed.Take(key)
-			return allowed, resetAt.Sub(o.now()), err
-		},
-		reset:   fixed.Reset,
-		close:   fixed.Close,
-		keyFunc: o.keyFunc,
-		now:     o.now,
+	if err != nil {
+		panic(err)
 	}
+	return wrap(l, o)
 }
 
 // NewSlidingWindow returns a Limiter that allows roughly maxCount requests
 // per client in any period of the given length, using the sliding window
 // counter algorithm (see limiters.SlidingWindowLimiter). Requests it denies
 // are not counted. A store passed with WithStore must implement
-// store.SlidingStore. It panics if window is not positive, maxCount is
-// negative, or the store does not implement store.SlidingStore.
+// store.SlidingWindowStore. It panics if the configuration is invalid.
 func NewSlidingWindow(maxCount int, window time.Duration, opts ...Option) *Limiter {
 	o := buildOptions(opts)
-	sliding := limiters.NewSlidingWindowLimiter(config.Config{
+	l, err := limiters.NewSlidingWindowLimiter(config.Config{
 		MaxCount: maxCount,
 		Window:   window,
 		Store:    o.store,
 	})
+	if err != nil {
+		panic(err)
+	}
+	return wrap(l, o)
+}
+
+func wrap(l limiters.Limiter, o options) *Limiter {
 	return &Limiter{
-		take:    sliding.TakeWithWait,
-		reset:   sliding.Reset,
-		close:   sliding.Close,
+		take: func(key string) (bool, time.Duration, error) {
+			res, err := l.Take(context.Background(), key)
+			return res.Allowed, res.RetryAfter, err
+		},
+		reset:   func(key string) error { return l.Reset(context.Background(), key) },
+		close:   l.Close,
 		keyFunc: o.keyFunc,
 		now:     o.now,
 	}

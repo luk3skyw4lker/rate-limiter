@@ -1,64 +1,80 @@
-// Package limiters provides rate limiting algorithms.
 package limiters
 
 import (
+	"context"
+	"fmt"
 	"time"
 
 	"github.com/luk3skyw4lker/rate-limiter/config"
 	"github.com/luk3skyw4lker/rate-limiter/store"
 )
 
-// FixedWindowLimiter allows up to MaxCount requests per client in each
-// fixed window of length Window. It is safe for concurrent use.
+// FixedWindowLimiter allows up to MaxCount requests per key in each fixed
+// window of length Window. Where a window starts depends on the store; the
+// in-memory store starts a key's window at its first request. Every request
+// is counted, including denied ones. It is safe for concurrent use.
+//
+// Its Results report:
+//   - Remaining: max(0, MaxCount - count), where count is the number of
+//     requests in the current window including this one.
+//   - ResetAfter: the time left in the current window.
+//   - RetryAfter: when denied, the same as ResetAfter; otherwise 0.
 type FixedWindowLimiter struct {
-	maxCount int
-	window   time.Duration
-	store    store.Store
+	limit  int
+	window time.Duration
+	store  store.FixedWindowStore
 }
 
-// NewFixedWindowLimiter returns a limiter for the given configuration.
-// It panics if Window is not positive or MaxCount is negative.
-func NewFixedWindowLimiter(limiterConfig config.Config) *FixedWindowLimiter {
-	if limiterConfig.Window <= 0 {
-		panic("limiters: non-positive Window")
+// NewFixedWindowLimiter returns a limiter for cfg. cfg.Store must implement
+// store.FixedWindowStore; if nil, a new store.InMemoryStore is used. It
+// returns an error wrapping ErrInvalidWindow, ErrInvalidLimit or
+// ErrUnsupportedStore if cfg is invalid.
+func NewFixedWindowLimiter(cfg config.Config) (*FixedWindowLimiter, error) {
+	if err := validate(cfg); err != nil {
+		return nil, err
 	}
-	if limiterConfig.MaxCount < 0 {
-		panic("limiters: negative MaxCount")
-	}
-	s := limiterConfig.Store
-	if s == nil {
+	var s store.FixedWindowStore
+	if cfg.Store == nil {
 		s = store.NewInMemoryStore()
+	} else {
+		var ok bool
+		if s, ok = cfg.Store.(store.FixedWindowStore); !ok {
+			return nil, fmt.Errorf("%w: %T does not implement store.FixedWindowStore", ErrUnsupportedStore, cfg.Store)
+		}
 	}
-	return &FixedWindowLimiter{
-		maxCount: limiterConfig.MaxCount,
-		window:   limiterConfig.Window,
-		store:    s,
-	}
+	return &FixedWindowLimiter{limit: cfg.MaxCount, window: cfg.Window, store: s}, nil
 }
 
-// Allow records a request for clientId and reports whether it is within the
-// limit. It returns false if the store fails.
-func (l *FixedWindowLimiter) Allow(clientId string) bool {
-	allowed, _, err := l.Take(clientId)
-	return err == nil && allowed
-}
-
-// Take records a request for clientId and reports whether it is within the
-// limit, together with the time the client's current window ends.
-func (l *FixedWindowLimiter) Take(clientId string) (allowed bool, resetAt time.Time, err error) {
-	count, resetAt, err := l.store.Increment(clientId, l.window)
+// Take implements Limiter.
+func (l *FixedWindowLimiter) Take(ctx context.Context, key string) (Result, error) {
+	count, resetAfter, err := l.store.Increment(ctx, key, l.window)
 	if err != nil {
-		return false, time.Time{}, err
+		return Result{Limit: l.limit}, err
 	}
-	return count <= l.maxCount, resetAt, nil
+	res := Result{
+		Allowed:    count <= l.limit,
+		Limit:      l.limit,
+		Remaining:  max(0, l.limit-count),
+		ResetAfter: resetAfter,
+	}
+	if !res.Allowed {
+		res.RetryAfter = resetAfter
+	}
+	return res, nil
 }
 
-// Reset discards the client's current window, allowing it again immediately.
-func (l *FixedWindowLimiter) Reset(clientId string) error {
-	return l.store.Reset(clientId)
+// Allow implements Limiter.
+func (l *FixedWindowLimiter) Allow(ctx context.Context, key string) bool {
+	res, err := l.Take(ctx, key)
+	return err == nil && res.Allowed
 }
 
-// Close closes the underlying store.
+// Reset implements Limiter.
+func (l *FixedWindowLimiter) Reset(ctx context.Context, key string) error {
+	return l.store.Reset(ctx, key)
+}
+
+// Close implements Limiter.
 func (l *FixedWindowLimiter) Close() error {
 	return l.store.Close()
 }

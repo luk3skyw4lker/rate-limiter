@@ -1,6 +1,7 @@
 package ratelimiter_test
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -182,7 +183,7 @@ func TestWithStore(t *testing.T) {
 		t.Fatal("expected first allowed, second denied")
 	}
 	// The supplied store holds the state.
-	if err := s.Reset("k"); err != nil {
+	if err := s.Reset(context.Background(), "k"); err != nil {
 		t.Fatal(err)
 	}
 	if !l.Allow("k") {
