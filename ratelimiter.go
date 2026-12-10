@@ -1,7 +1,7 @@
 // Package ratelimiter provides fixed window and sliding window rate limiters
 // with HTTP middleware.
 //
-//	limiter := ratelimiter.New(5, time.Minute) // 5 requests per minute
+//	limiter := ratelimiter.MustNew(5, time.Minute) // 5 requests per minute
 //	http.Handle("/", limiter.Middleware(yourHandler))
 //
 // New uses a fixed window, which lets a client send up to twice the limit
@@ -11,11 +11,14 @@
 // http.Request.RemoteAddr. Behind a reverse proxy or load balancer that is
 // the proxy's address; use WithKeyFunc to derive the key from a header your
 // proxy sets, and only if clients cannot set that header themselves.
+//
+// Limiter.Take reports a Result (an alias of limiters.Result) with the
+// remaining allowance and how long to wait; Middleware turns it into
+// RateLimit-* and Retry-After response headers.
 package ratelimiter
 
 import (
 	"context"
-	"math"
 	"net"
 	"net/http"
 	"strconv"
@@ -24,6 +27,26 @@ import (
 	"github.com/luk3skyw4lker/rate-limiter/config"
 	"github.com/luk3skyw4lker/rate-limiter/limiters"
 	"github.com/luk3skyw4lker/rate-limiter/store"
+)
+
+// Result is the outcome of Limiter.Take. See limiters.Result for the meaning
+// of each field and limiters.FixedWindowLimiter and
+// limiters.SlidingWindowLimiter for how each algorithm fills it in.
+type Result = limiters.Result
+
+// Errors returned by New and NewSlidingWindow (and the panic values of
+// MustNew and MustNewSlidingWindow). They are the same values as the
+// corresponding errors in package limiters and are wrapped with details, so
+// test for them with errors.Is.
+var (
+	// ErrInvalidWindow means the window is not positive.
+	ErrInvalidWindow = limiters.ErrInvalidWindow
+	// ErrInvalidLimit means the limit is negative.
+	ErrInvalidLimit = limiters.ErrInvalidLimit
+	// ErrUnsupportedStore means the store passed with WithStore does not
+	// implement the interface the algorithm needs: store.FixedWindowStore for
+	// New, store.SlidingWindowStore for NewSlidingWindow.
+	ErrUnsupportedStore = limiters.ErrUnsupportedStore
 )
 
 // KeyFunc returns the key that identifies the client making a request.
@@ -43,13 +66,8 @@ func RemoteIP(r *http.Request) string {
 // Limiter is a rate limiter with HTTP middleware. It is safe for concurrent
 // use.
 type Limiter struct {
-	// take records a request for key and, when it is denied, reports how long
-	// the client must wait.
-	take    func(key string) (allowed bool, wait time.Duration, err error)
-	reset   func(key string) error
-	close   func() error
+	limiter limiters.Limiter
 	keyFunc KeyFunc
-	now     func() time.Time
 }
 
 type options struct {
@@ -61,8 +79,10 @@ type options struct {
 // Option configures a Limiter.
 type Option func(*options)
 
-// WithStore sets the store that keeps per-client counts. The default is a
-// new store.InMemoryStore. Limiter.Close closes the store.
+// WithStore sets the store that keeps per-client state. It must implement
+// store.FixedWindowStore for New and store.SlidingWindowStore for
+// NewSlidingWindow. The default is a new store.InMemoryStore, which
+// implements both. Limiter.Close closes the store.
 func WithStore(s store.Store) Option {
 	return func(o *options) { o.store = s }
 }
@@ -77,9 +97,10 @@ func WithKeyFunc(f KeyFunc) Option {
 	}
 }
 
-// WithClock sets the time source, mainly for tests. It is used to compute
-// Retry-After and, when no store is supplied, by the default in-memory store.
-// The default is time.Now.
+// WithClock sets the time source of the default in-memory store, mainly for
+// tests. It has no effect when a store is supplied with WithStore; configure
+// that store's clock instead (for example with store.WithClock). The default
+// is time.Now.
 func WithClock(now func() time.Time) Option {
 	return func(o *options) {
 		if now != nil {
@@ -88,51 +109,53 @@ func WithClock(now func() time.Time) Option {
 	}
 }
 
-// New returns a Limiter that allows maxCount requests per client in each
-// fixed window of the given length. It panics if window is not positive or
-// maxCount is negative.
-func New(maxCount int, window time.Duration, opts ...Option) *Limiter {
+// New returns a Limiter that allows limit requests per client in each fixed
+// window of the given length (see limiters.FixedWindowLimiter). It returns an
+// error wrapping ErrInvalidWindow if window is not positive, ErrInvalidLimit
+// if limit is negative, or ErrUnsupportedStore if the store passed with
+// WithStore does not implement store.FixedWindowStore.
+func New(limit int, window time.Duration, opts ...Option) (*Limiter, error) {
 	o := buildOptions(opts)
-	l, err := limiters.NewFixedWindowLimiter(config.Config{
-		MaxCount: maxCount,
-		Window:   window,
-		Store:    o.store,
-	})
+	l, err := limiters.NewFixedWindowLimiter(config.Config{MaxCount: limit, Window: window, Store: o.store})
+	if err != nil {
+		return nil, err
+	}
+	return &Limiter{limiter: l, keyFunc: o.keyFunc}, nil
+}
+
+// MustNew is like New but panics with the error if New fails. It is meant
+// for limits fixed at compile time.
+func MustNew(limit int, window time.Duration, opts ...Option) *Limiter {
+	return must(New(limit, window, opts...))
+}
+
+// NewSlidingWindow returns a Limiter that allows roughly limit requests per
+// client in any period of the given length, using the sliding window counter
+// algorithm (see limiters.SlidingWindowLimiter). Requests it denies are not
+// counted. It returns an error wrapping ErrInvalidWindow if window is not
+// positive, ErrInvalidLimit if limit is negative, or ErrUnsupportedStore if
+// the store passed with WithStore does not implement
+// store.SlidingWindowStore.
+func NewSlidingWindow(limit int, window time.Duration, opts ...Option) (*Limiter, error) {
+	o := buildOptions(opts)
+	l, err := limiters.NewSlidingWindowLimiter(config.Config{MaxCount: limit, Window: window, Store: o.store})
+	if err != nil {
+		return nil, err
+	}
+	return &Limiter{limiter: l, keyFunc: o.keyFunc}, nil
+}
+
+// MustNewSlidingWindow is like NewSlidingWindow but panics with the error if
+// NewSlidingWindow fails. It is meant for limits fixed at compile time.
+func MustNewSlidingWindow(limit int, window time.Duration, opts ...Option) *Limiter {
+	return must(NewSlidingWindow(limit, window, opts...))
+}
+
+func must(l *Limiter, err error) *Limiter {
 	if err != nil {
 		panic(err)
 	}
-	return wrap(l, o)
-}
-
-// NewSlidingWindow returns a Limiter that allows roughly maxCount requests
-// per client in any period of the given length, using the sliding window
-// counter algorithm (see limiters.SlidingWindowLimiter). Requests it denies
-// are not counted. A store passed with WithStore must implement
-// store.SlidingWindowStore. It panics if the configuration is invalid.
-func NewSlidingWindow(maxCount int, window time.Duration, opts ...Option) *Limiter {
-	o := buildOptions(opts)
-	l, err := limiters.NewSlidingWindowLimiter(config.Config{
-		MaxCount: maxCount,
-		Window:   window,
-		Store:    o.store,
-	})
-	if err != nil {
-		panic(err)
-	}
-	return wrap(l, o)
-}
-
-func wrap(l limiters.Limiter, o options) *Limiter {
-	return &Limiter{
-		take: func(key string) (bool, time.Duration, error) {
-			res, err := l.Take(context.Background(), key)
-			return res.Allowed, res.RetryAfter, err
-		},
-		reset:   func(key string) error { return l.Reset(context.Background(), key) },
-		close:   l.Close,
-		keyFunc: o.keyFunc,
-		now:     o.now,
-	}
+	return l
 }
 
 func buildOptions(opts []Option) options {
@@ -146,36 +169,57 @@ func buildOptions(opts []Option) options {
 	return o
 }
 
+// Take records a request for key and reports the outcome. If the store fails
+// (including because ctx is done), it returns the error and a Result whose
+// Allowed is false.
+func (l *Limiter) Take(ctx context.Context, key string) (Result, error) {
+	return l.limiter.Take(ctx, key)
+}
+
 // Allow records a request for key and reports whether it is within the
-// limit. It returns false if the store fails.
-func (l *Limiter) Allow(key string) bool {
-	allowed, _, err := l.take(key)
-	return err == nil && allowed
+// limit. It returns false (fails closed) if the store fails.
+func (l *Limiter) Allow(ctx context.Context, key string) bool {
+	return l.limiter.Allow(ctx, key)
 }
 
 // Reset discards key's current state, allowing it again immediately.
-func (l *Limiter) Reset(key string) error {
-	return l.reset(key)
+func (l *Limiter) Reset(ctx context.Context, key string) error {
+	return l.limiter.Reset(ctx, key)
 }
 
 // Close closes the underlying store.
 func (l *Limiter) Close() error {
-	return l.close()
+	return l.limiter.Close()
 }
 
-// Middleware returns a handler that rate limits requests to next. Requests
-// over the limit get 429 Too Many Requests with a Retry-After header giving
-// the seconds until the client may retry. If the store fails, the
-// request is rejected with 500 Internal Server Error.
+// Middleware returns a handler that rate limits requests to next, keyed by
+// the Limiter's KeyFunc and using the request's context for store calls.
+//
+// Every response to a request that was checked, allowed or not, carries
+// these headers, in the style of the IETF RateLimit header fields draft
+// (draft-ietf-httpapi-ratelimit-headers-06):
+//
+//   - RateLimit-Limit: the configured limit.
+//   - RateLimit-Remaining: Result.Remaining.
+//   - RateLimit-Reset: Result.ResetAfter in seconds, rounded up.
+//
+// Requests over the limit get 429 Too Many Requests and a Retry-After header
+// with Result.RetryAfter in seconds, rounded up, and at least 1. If the store
+// fails, the request is rejected with 500 Internal Server Error and no rate
+// limit headers.
 func (l *Limiter) Middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		allowed, wait, err := l.take(l.keyFunc(r))
+		res, err := l.limiter.Take(r.Context(), l.keyFunc(r))
 		if err != nil {
 			http.Error(w, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
 			return
 		}
-		if !allowed {
-			w.Header().Set("Retry-After", strconv.Itoa(retryAfterSeconds(wait)))
+		h := w.Header()
+		h.Set("RateLimit-Limit", strconv.Itoa(res.Limit))
+		h.Set("RateLimit-Remaining", strconv.Itoa(res.Remaining))
+		h.Set("RateLimit-Reset", strconv.Itoa(ceilSeconds(res.ResetAfter)))
+		if !res.Allowed {
+			h.Set("Retry-After", strconv.Itoa(max(1, ceilSeconds(res.RetryAfter))))
 			http.Error(w, http.StatusText(http.StatusTooManyRequests), http.StatusTooManyRequests)
 			return
 		}
@@ -183,11 +227,10 @@ func (l *Limiter) Middleware(next http.Handler) http.Handler {
 	})
 }
 
-// retryAfterSeconds rounds d up to whole seconds, with a minimum of 1.
-func retryAfterSeconds(d time.Duration) int {
-	s := int(math.Ceil(d.Seconds()))
-	if s < 1 {
-		return 1
+// ceilSeconds rounds d up to whole seconds. Negative durations give 0.
+func ceilSeconds(d time.Duration) int {
+	if d <= 0 {
+		return 0
 	}
-	return s
+	return int((d + time.Second - 1) / time.Second)
 }
