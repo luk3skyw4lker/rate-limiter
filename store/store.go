@@ -1,62 +1,84 @@
+// Package store provides storage backends for rate limiters.
 package store
 
-import "sync"
+import (
+	"sync"
+	"time"
+)
 
+// Store keeps per-client request counts for fixed windows.
+//
+// Implementations must be safe for concurrent use.
 type Store interface {
-	GetCurrentCount(clientId string) (int, error)
-	IncrementCount(clientId string) (int, error)
-	ResetCount(clientId string) error
+	// Increment atomically records one request for clientId and returns the
+	// number of requests seen in the client's current window (including this
+	// one) and the time that window ends. If the client has no window, or its
+	// window has elapsed, a new window of the given length starts now.
+	Increment(clientId string, window time.Duration) (count int, resetAt time.Time, err error)
+	// Reset discards the client's current window.
+	Reset(clientId string) error
+	// Close releases any resources held by the store.
 	Close() error
+}
+
+type entry struct {
+	count   int
+	resetAt time.Time
 }
 
 // InMemoryStore is a Store backed by a map. It is safe for concurrent use.
 type InMemoryStore struct {
-	mu     sync.Mutex
-	counts map[string]int
+	mu      sync.Mutex
+	entries map[string]*entry
+	now     func() time.Time
 }
 
-func NewInMemoryStore() *InMemoryStore {
-	return &InMemoryStore{
-		counts: make(map[string]int),
+// Option configures an InMemoryStore.
+type Option func(*InMemoryStore)
+
+// WithClock sets the function used to read the current time. It is mainly
+// useful in tests. The default is time.Now.
+func WithClock(now func() time.Time) Option {
+	return func(s *InMemoryStore) { s.now = now }
+}
+
+// NewInMemoryStore returns an empty InMemoryStore.
+func NewInMemoryStore(opts ...Option) *InMemoryStore {
+	s := &InMemoryStore{
+		entries: make(map[string]*entry),
+		now:     time.Now,
 	}
+	for _, opt := range opts {
+		opt(s)
+	}
+	return s
 }
 
-func (s *InMemoryStore) GetCurrentCount(clientId string) (int, error) {
+// Increment implements Store.
+func (s *InMemoryStore) Increment(clientId string, window time.Duration) (int, time.Time, error) {
+	now := s.now()
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	count, exists := s.counts[clientId]
-	if !exists {
-		return 0, nil // No count found for clientId
+	e, ok := s.entries[clientId]
+	if !ok || !now.Before(e.resetAt) {
+		e = &entry{resetAt: now.Add(window)}
+		s.entries[clientId] = e
 	}
-	return count, nil
+	e.count++
+	return e.count, e.resetAt, nil
 }
 
-func (s *InMemoryStore) IncrementCount(clientId string) (int, error) {
+// Reset implements Store.
+func (s *InMemoryStore) Reset(clientId string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-
-	count, exists := s.counts[clientId]
-	if !exists {
-		count = 0
-	}
-	count++
-	s.counts[clientId] = count
-	return count, nil
-}
-
-func (s *InMemoryStore) ResetCount(clientId string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	if _, exists := s.counts[clientId]; !exists {
-		return nil // No count to reset for clientId
-	}
-	delete(s.counts, clientId)
+	delete(s.entries, clientId)
 	return nil
 }
 
+// Close implements Store. The in-memory store holds no external resources.
 func (s *InMemoryStore) Close() error {
-	// In-memory store does not require any cleanup
 	return nil
 }

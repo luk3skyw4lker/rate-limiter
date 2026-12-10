@@ -1,8 +1,18 @@
+// Package config holds limiter configuration.
 package config
 
-import "github.com/luk3skyw4lker/rate-limiter/store"
+import (
+	"time"
 
+	"github.com/luk3skyw4lker/rate-limiter/store"
+)
+
+// Config configures a fixed window limiter.
 type Config struct {
+	// MaxCount is the number of requests allowed per client per window.
 	MaxCount int
-	Store    store.Store
+	// Window is the length of each fixed window. It must be positive.
+	Window time.Duration
+	// Store keeps the per-client counts. If nil, a new in-memory store is used.
+	Store store.Store
 }
