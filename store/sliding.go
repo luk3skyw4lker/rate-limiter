@@ -1,30 +1,47 @@
 package store
 
 import (
+	"context"
 	"math"
 	"time"
 )
 
-// SlidingStore is a Store that also supports the sliding window counter
+// SlidingWindowStore is a Store that supports the sliding window counter
 // algorithm used by limiters.SlidingWindowLimiter.
 //
-// It is a separate interface so that Store implementations written for the
-// fixed window limiter keep compiling.
-type SlidingStore interface {
+// Windows of the given length are aligned to the Unix epoch (on the store's
+// clock). For a key, curr is the number of requests allowed so far in the
+// current window, prev the number allowed in the previous one, and elapsed
+// the time since the current window started. The estimate is
+//
+//	prev*(1-elapsed/window) + curr
+//
+// and a request is allowed when the estimate before it is below limit.
+type SlidingWindowStore interface {
 	Store
-	// TakeSliding atomically decides whether one more request from clientId
-	// fits in the sliding window and, if it does, records it. Denied requests
-	// are not recorded.
-	//
-	// Windows of the given length are aligned to the Unix epoch. A request is
-	// allowed when prev*(1-elapsed/window) + curr < maxCount, where curr is the
-	// number of requests allowed so far in the current window, prev the number
-	// allowed in the previous one, and elapsed the time since the current
-	// window started.
-	//
-	// When the request is denied, retryAfter is how long the client must wait
-	// before a request would be allowed, assuming no other requests.
-	TakeSliding(clientId string, window time.Duration, maxCount int) (allowed bool, retryAfter time.Duration, err error)
+	// TakeSliding atomically decides whether one more request for key fits
+	// in the sliding window and, only if it does, records it. Denied requests
+	// are not recorded. See SlidingResult for what is reported.
+	TakeSliding(ctx context.Context, key string, window time.Duration, limit int) (SlidingResult, error)
+}
+
+// SlidingResult is the outcome of SlidingWindowStore.TakeSliding.
+type SlidingResult struct {
+	// Allowed reports whether the request was allowed (and recorded).
+	Allowed bool
+	// Estimate is the weighted request count after the decision:
+	// prev*(1-elapsed/window) + curr, where curr includes this request if it
+	// was allowed.
+	Estimate float64
+	// RetryAfter is, when the request was denied, how long the client must
+	// wait before a request would be allowed, assuming it sends nothing in
+	// between. It is 0 when the request was allowed.
+	RetryAfter time.Duration
+	// ResetAfter is how long until neither counter contributes to the
+	// estimate any more, if the client sends nothing else: the rest of the
+	// current window plus one full window if curr > 0; otherwise the rest of
+	// the current window if prev > 0; otherwise 0.
+	ResetAfter time.Duration
 }
 
 type slidingEntry struct {
@@ -34,23 +51,25 @@ type slidingEntry struct {
 	prev   int   // requests allowed in window index-1
 }
 
-// TakeSliding implements SlidingStore.
-func (s *InMemoryStore) TakeSliding(clientId string, window time.Duration, maxCount int) (bool, time.Duration, error) {
+// TakeSliding implements SlidingWindowStore. It returns ctx.Err() without
+// recording anything if ctx is already done.
+func (s *InMemoryStore) TakeSliding(ctx context.Context, key string, window time.Duration, limit int) (SlidingResult, error) {
+	if err := ctx.Err(); err != nil {
+		return SlidingResult{}, err
+	}
 	now := s.now()
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if !now.Before(s.nextSweep) {
-		s.sweep(now)
-	}
+	s.maybeSweep(now)
 
 	index, elapsed := windowPosition(now, window)
 
-	e, ok := s.sliding[clientId]
+	e, ok := s.sliding[key]
 	if !ok {
 		e = &slidingEntry{window: window, index: index}
-		s.sliding[clientId] = e
+		s.sliding[key] = e
 	}
 	switch {
 	case e.index == index:
@@ -61,17 +80,23 @@ func (s *InMemoryStore) TakeSliding(clientId string, window time.Duration, maxCo
 	}
 	e.window = window
 
-	if maxCount <= 0 {
-		return false, window, nil
-	}
-
 	fraction := float64(elapsed) / float64(window)
 	estimate := float64(e.prev)*(1-fraction) + float64(e.curr)
-	if estimate < float64(maxCount) {
+
+	var res SlidingResult
+	switch {
+	case limit <= 0:
+		res.RetryAfter = window
+	case estimate < float64(limit):
 		e.curr++
-		return true, 0, nil
+		estimate++
+		res.Allowed = true
+	default:
+		res.RetryAfter = slidingRetryAfter(e.prev, e.curr, limit, elapsed, window)
 	}
-	return false, slidingRetryAfter(e.prev, e.curr, maxCount, elapsed, window), nil
+	res.Estimate = estimate
+	res.ResetAfter = slidingResetAfter(e.prev, e.curr, elapsed, window)
+	return res, nil
 }
 
 // windowPosition returns the index of the epoch-aligned window containing t
@@ -88,23 +113,36 @@ func windowPosition(t time.Time, window time.Duration) (index int64, elapsed tim
 	return index, elapsed
 }
 
-// slidingRetryAfter returns the wait until prev*(1-f)+curr < max holds again,
-// for a client that is currently denied and sends nothing in between.
-// It requires max > 0.
-func slidingRetryAfter(prev, curr, max int, elapsed, window time.Duration) time.Duration {
+// slidingResetAfter returns how long until neither counter contributes to
+// the estimate, if no more requests are recorded.
+func slidingResetAfter(prev, curr int, elapsed, window time.Duration) time.Duration {
+	switch {
+	case curr > 0:
+		return window - elapsed + window
+	case prev > 0:
+		return window - elapsed
+	default:
+		return 0
+	}
+}
+
+// slidingRetryAfter returns the wait until prev*(1-f)+curr < limit holds
+// again, for a client that is currently denied and sends nothing in between.
+// It requires limit > 0.
+func slidingRetryAfter(prev, curr, limit int, elapsed, window time.Duration) time.Duration {
 	w := float64(window)
 	var wait float64
-	if curr < max {
-		// The previous window's weight must fall below max-curr within the
-		// current window: f > 1 - (max-curr)/prev. Being denied with curr <
-		// max implies prev > 0.
-		target := (1 - float64(max-curr)/float64(prev)) * w
+	if curr < limit {
+		// The previous window's weight must fall below limit-curr within the
+		// current window: f > 1 - (limit-curr)/prev. Being denied with curr <
+		// limit implies prev > 0.
+		target := (1 - float64(limit-curr)/float64(prev)) * w
 		wait = target - float64(elapsed)
 	} else {
 		// Wait for the next window, where this window's count becomes the
-		// weighted previous one: f > 1 - max/curr.
+		// weighted previous one: f > 1 - limit/curr.
 		remaining := w - float64(elapsed)
-		wait = remaining + (1-float64(max)/float64(curr))*w
+		wait = remaining + (1-float64(limit)/float64(curr))*w
 	}
 	// The inequality is strict, so the boundary itself is still denied.
 	d := time.Duration(math.Ceil(wait)) + 1

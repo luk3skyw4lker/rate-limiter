@@ -1,88 +1,92 @@
 package limiters
 
 import (
+	"context"
+	"fmt"
+	"math"
 	"time"
 
 	"github.com/luk3skyw4lker/rate-limiter/config"
 	"github.com/luk3skyw4lker/rate-limiter/store"
 )
 
-// SlidingWindowLimiter allows roughly MaxCount requests per client in any
+// SlidingWindowLimiter allows roughly MaxCount requests per key in any
 // period of length Window, using the sliding window counter algorithm: the
 // previous fixed window's count is weighted by how much of it still overlaps
-// the sliding window. Unlike FixedWindowLimiter it does not let a client send
-// 2*MaxCount requests around a window boundary. Denied requests are not
-// counted. It is safe for concurrent use.
+// the sliding window (see store.SlidingWindowStore). Unlike
+// FixedWindowLimiter it does not let a client send 2*MaxCount requests around
+// a window boundary. Denied requests are not counted. It is safe for
+// concurrent use.
+//
+// Its Results report:
+//   - Remaining: max(0, MaxCount - floor(E)), where E is the estimate after
+//     this request (store.SlidingResult.Estimate). A further request is
+//     allowed while E+j < MaxCount, so this is exactly the number of further
+//     requests that would be allowed at this instant; e.g. with MaxCount 10
+//     and E = 8.5, two more fit (at 8.5 and 9.5). It is 0 when denied.
+//   - RetryAfter: when denied, the exact time until the estimate drops below
+//     MaxCount; otherwise 0.
+//   - ResetAfter: the time until neither counter contributes to the estimate:
+//     the rest of the current window plus one full window if the current
+//     window has requests; otherwise the rest of the current window if the
+//     previous one had requests; otherwise 0.
 type SlidingWindowLimiter struct {
-	maxCount int
-	window   time.Duration
-	store    store.SlidingStore
-	now      func() time.Time
+	limit  int
+	window time.Duration
+	store  store.SlidingWindowStore
 }
 
-// NewSlidingWindowLimiter returns a limiter for the given configuration.
-// Store must implement store.SlidingStore; if nil, a new in-memory store is
-// used. It panics if Window is not positive, MaxCount is negative, or Store
-// does not implement store.SlidingStore.
-func NewSlidingWindowLimiter(limiterConfig config.Config) *SlidingWindowLimiter {
-	if limiterConfig.Window <= 0 {
-		panic("limiters: non-positive Window")
+// NewSlidingWindowLimiter returns a limiter for cfg. cfg.Store must implement
+// store.SlidingWindowStore; if nil, a new store.InMemoryStore is used. It
+// returns an error wrapping ErrInvalidWindow, ErrInvalidLimit or
+// ErrUnsupportedStore if cfg is invalid.
+func NewSlidingWindowLimiter(cfg config.Config) (*SlidingWindowLimiter, error) {
+	if err := validate(cfg); err != nil {
+		return nil, err
 	}
-	if limiterConfig.MaxCount < 0 {
-		panic("limiters: negative MaxCount")
-	}
-	var s store.SlidingStore
-	if limiterConfig.Store == nil {
+	var s store.SlidingWindowStore
+	if cfg.Store == nil {
 		s = store.NewInMemoryStore()
 	} else {
 		var ok bool
-		s, ok = limiterConfig.Store.(store.SlidingStore)
-		if !ok {
-			panic("limiters: Store does not implement store.SlidingStore")
+		if s, ok = cfg.Store.(store.SlidingWindowStore); !ok {
+			return nil, fmt.Errorf("%w: %T does not implement store.SlidingWindowStore", ErrUnsupportedStore, cfg.Store)
 		}
 	}
-	return &SlidingWindowLimiter{
-		maxCount: limiterConfig.MaxCount,
-		window:   limiterConfig.Window,
-		store:    s,
-		now:      time.Now,
-	}
+	return &SlidingWindowLimiter{limit: cfg.MaxCount, window: cfg.Window, store: s}, nil
 }
 
-// Allow records a request for clientId and reports whether it is within the
-// limit. It returns false if the store fails.
-func (l *SlidingWindowLimiter) Allow(clientId string) bool {
-	allowed, _, err := l.Take(clientId)
-	return err == nil && allowed
-}
-
-// Take records a request for clientId and reports whether it is within the
-// limit. When it is not, retryAt is the earliest time a request from this
-// client would be allowed, assuming it sends nothing in between.
-func (l *SlidingWindowLimiter) Take(clientId string) (allowed bool, retryAt time.Time, err error) {
-	allowed, retryAfter, err := l.TakeWithWait(clientId)
-	if err != nil || allowed {
-		return allowed, time.Time{}, err
-	}
-	return false, l.now().Add(retryAfter), nil
-}
-
-// TakeWithWait is like Take but reports how long the client must wait instead
-// of the time it may retry.
-func (l *SlidingWindowLimiter) TakeWithWait(clientId string) (allowed bool, retryAfter time.Duration, err error) {
-	allowed, retryAfter, err = l.store.TakeSliding(clientId, l.window, l.maxCount)
+// Take implements Limiter.
+func (l *SlidingWindowLimiter) Take(ctx context.Context, key string) (Result, error) {
+	sr, err := l.store.TakeSliding(ctx, key, l.window, l.limit)
 	if err != nil {
-		return false, 0, err
+		return Result{Limit: l.limit}, err
 	}
-	return allowed, retryAfter, nil
+	res := Result{
+		Allowed:    sr.Allowed,
+		Limit:      l.limit,
+		ResetAfter: sr.ResetAfter,
+	}
+	if sr.Allowed {
+		res.Remaining = max(0, l.limit-int(math.Floor(sr.Estimate)))
+	} else {
+		res.RetryAfter = sr.RetryAfter
+	}
+	return res, nil
 }
 
-// Reset discards the client's state, allowing it again immediately.
-func (l *SlidingWindowLimiter) Reset(clientId string) error {
-	return l.store.Reset(clientId)
+// Allow implements Limiter.
+func (l *SlidingWindowLimiter) Allow(ctx context.Context, key string) bool {
+	res, err := l.Take(ctx, key)
+	return err == nil && res.Allowed
 }
 
-// Close closes the underlying store.
+// Reset implements Limiter.
+func (l *SlidingWindowLimiter) Reset(ctx context.Context, key string) error {
+	return l.store.Reset(ctx, key)
+}
+
+// Close implements Limiter.
 func (l *SlidingWindowLimiter) Close() error {
 	return l.store.Close()
 }
